@@ -7,6 +7,8 @@
 //! 2. Trains the model on seed + that scan, as `ml::train` does.
 //! 3. Scores it on `ml_eval.tsv`: hand-labelled items the rules don't cover,
 //!    from apps that are not in the seed. These are never trained on.
+//!    Pass a `training.tsv` from an analytics report (`-- path/to/training.tsv`)
+//!    to score it on your own labels too.
 //! 4. Also runs 5-fold cross-validation over the seed, grouped by app, so the
 //!    same app never sits on both sides of a split.
 
@@ -22,6 +24,9 @@ const DAY: u64 = 86_400;
 const MB: u64 = 1_000_000;
 const SEED: &str = include_str!("../src/ml/seed.tsv");
 const EVAL: &str = include_str!("ml_eval.tsv");
+/// Rows after this line in `ml_eval.tsv` came later; they're scored apart so
+/// numbers for the original set stay comparable.
+const REAL_MAC: &str = "# ── added in 0.12";
 
 fn home() -> PathBuf {
     PathBuf::from("/Users/demo")
@@ -378,16 +383,18 @@ fn main() {
     let tree = simulated_home();
     let seed = rows(original_seed());
     let seed_lines: Vec<&str> = SEED.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).collect();
-    let eval: Vec<Row> = rows(EVAL)
-        .into_iter()
-        .filter(|r| {
+    let gaps = |text: &str| -> Vec<Row> {
+        let mut r = rows(text);
+        r.retain(|r| {
             let gap = judge.judge(&r.path, &r.node).is_none();
             if !gap {
                 eprintln!("skipping (a rule covers it): {}", r.path.display());
             }
             gap
-        })
-        .collect();
+        });
+        r
+    };
+    let (original, real_mac) = EVAL.split_once(REAL_MAC).expect("marker in ml_eval.tsv");
 
     let model = train(SEED, &tree, &judge);
     let m = &model.metrics;
@@ -400,11 +407,27 @@ fn main() {
         m.temperature
     );
     println!();
-    let mut s = Score::default();
-    for r in &eval {
-        s.add(&model, &judge, r);
+    for (title, text) in
+        [("Held-out test set (ml_eval.tsv)", original), ("Look-alikes of real finds (ml_eval.tsv)", real_mac)]
+    {
+        let mut s = Score::default();
+        for r in &gaps(text) {
+            s.add(&model, &judge, r);
+        }
+        s.print(title);
+        println!();
     }
-    s.print("Held-out test set (ml_eval.tsv)");
+
+    // Your own labels, from a report's training.tsv. Scored, never trained on.
+    if let Some(file) = std::env::args().nth(1) {
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let mut s = Score::default();
+        for r in rows(&text).iter().filter(|r| judge.judge(&r.path, &r.node).is_none()) {
+            s.add(&model, &judge, r);
+        }
+        s.print(&format!("Your labels ({file})"));
+        println!();
+    }
 
     // Grouped 5-fold CV over the seed.
     let mut groups: Vec<String> = seed.iter().map(|r| group(&r.path)).collect();
@@ -425,6 +448,5 @@ fn main() {
             }
         }
     }
-    println!();
     cv.print("Seed, 5-fold cross-validation grouped by app");
 }

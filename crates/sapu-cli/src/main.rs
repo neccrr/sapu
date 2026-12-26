@@ -43,6 +43,9 @@ struct ScanArgs {
     /// Also cross into other volumes (external drives, network mounts)
     #[arg(long)]
     cross_volumes: bool,
+    /// Leave out iCloud, which can be slow to scan
+    #[arg(long)]
+    no_icloud: bool,
 }
 
 impl ScanArgs {
@@ -53,7 +56,11 @@ impl ScanArgs {
         }
     }
     fn options(&self) -> ScanOptions {
-        ScanOptions { include_hidden: !self.no_hidden, one_filesystem: !self.cross_volumes, ..Default::default() }
+        let skip = match self.root() {
+            Ok(root) if self.no_icloud => sapu_core::icloud::roots_under(&root),
+            _ => Vec::new(),
+        };
+        ScanOptions { include_hidden: !self.no_hidden, one_filesystem: !self.cross_volumes, skip }
     }
 }
 
@@ -96,6 +103,11 @@ enum Cmd {
     },
     /// Train Sapu's AI on this Mac and show how well it does
     Model {
+        #[command(flatten)]
+        args: ScanArgs,
+    },
+    /// Save an analytics report on the scan and Sapu AI, with training data (names replaced)
+    Report {
         #[command(flatten)]
         args: ScanArgs,
     },
@@ -155,7 +167,8 @@ fn main() -> Result<()> {
     sapu_core::paths::migrate();
     let verbosity: i8 = if cli.quiet { -1 } else { cli.verbose.min(3) as i8 };
 
-    let cmd = cli.cmd.unwrap_or(Cmd::Ui(ScanArgs { path: None, no_hidden: false, cross_volumes: false }));
+    let cmd =
+        cli.cmd.unwrap_or(Cmd::Ui(ScanArgs { path: None, no_hidden: false, cross_volumes: false, no_icloud: false }));
 
     if let Cmd::Ui(args) = cmd {
         let log_file = logging::init(verbosity, logging::Target::File)?;
@@ -179,6 +192,7 @@ fn main() -> Result<()> {
         }
         Cmd::Advise { args, clean, no_ai } => advise(&args, clean, no_ai)?,
         Cmd::Model { args } => model_report(&args)?,
+        Cmd::Report { args } => analytics_report(&args)?,
         Cmd::History { count } => history(count),
         Cmd::Data { clear_cache } => data_cmd(clear_cache)?,
         Cmd::Icloud { args, evict, download, delete, i_understand_this_deletes_from_icloud } => {
@@ -198,9 +212,12 @@ fn main() -> Result<()> {
 
 /// Run the scan on a worker thread while a spinner shows live counters.
 fn scan_with_spinner(args: &ScanArgs) -> Result<Tree> {
+    scan_with_progress(args, Arc::default())
+}
+
+fn scan_with_progress(args: &ScanArgs, progress: Arc<Progress>) -> Result<Tree> {
     let root = args.root()?;
     let opts = args.options();
-    let progress = Arc::new(Progress::default());
 
     let pb = logging::bars().add(ProgressBar::new_spinner());
     pb.set_style(
@@ -503,6 +520,25 @@ fn advise(args: &ScanArgs, clean: Option<Level>, no_ai: bool) -> Result<()> {
         done,
         style(format::size(freed)).green().bold()
     );
+    Ok(())
+}
+
+fn analytics_report(args: &ScanArgs) -> Result<()> {
+    let progress = Arc::new(Progress::default());
+    let tree = scan_with_progress(args, progress.clone())?;
+    let judge = Judge::new();
+    let model = sapu_core::ml::train(&tree, &judge);
+    let dir = sapu_core::report::save(&sapu_core::report::Input {
+        tree: &tree,
+        judge: &judge,
+        model: Some(&model),
+        areas: &progress.area_times(),
+        icloud: None,
+    })?;
+    println!();
+    println!("  {} Report saved in {}", style("✓").green().bold(), style(format::tilde(&dir)).bold());
+    println!("  {:<14} {}", "report.html", style("for you: shows real file names").dim());
+    println!("  {:<14} {}\n", "training.tsv", style("to train with or share: personal names replaced").dim());
     Ok(())
 }
 

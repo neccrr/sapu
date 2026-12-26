@@ -102,10 +102,11 @@ fn risky_contents(node: &Node, depth: usize) -> Option<&'static str> {
         return None;
     }
     for c in &node.children {
+        // A folder in a normal clone, a file in a git worktree.
+        if &*c.name == ".git" {
+            return Some("a git repository (your code history)");
+        }
         if c.is_dir() {
-            if &*c.name == ".git" {
-                return Some("a git repository (your code history)");
-            }
             if c.name.ends_with(".photoslibrary") {
                 return Some("a Photos library");
             }

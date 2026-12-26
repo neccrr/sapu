@@ -104,3 +104,37 @@ Keep	dir	Music/Audio Music Apps	2000	30
 Keep	dir	.config/nvim	1	10
 Keep	dir	.aws	1	30
 Keep	dir	.kube	1	30
+# ── added in 0.12: look-alikes of what a real Mac turned up ──
+# Generic versions, written before any matching training rows. Scored on their own.
+Keep	dir	.codex/worktrees/a1b2/handbook/lessons/modules	350	60
+Keep	dir	.codex/worktrees/a1b2/handbook/assets	150	60
+Keep	dir	.windsurf/worktrees/store/src/modules	30	20
+Keep	dir	Documents/code/handbook/docs/modules	200	40
+Keep	dir	Documents/code/handbook/public/images	200	90
+Keep	dir	Developer/terraform-live/modules	40	100
+Keep	dir	Developer/firmware/lib/cache	12	40
+Keep	dir	Library/Application Support/Zed/extensions/installed	150	20
+Keep	dir	Library/Application Support/GitHub Desktop/databases	20	2
+Keep	dir	Library/Application Support/Linear/Session Storage	5	1
+Keep	dir	Library/Application Support/Zed/languages/pyright/node_modules	60	30
+Keep	dir	.local/share/uv/tools/ruff	80	60
+Keep	dir	.vscode/extensions	1500	10
+Keep	dir	Library/Fonts	300	200
+Keep	dir	Library/Calendars	50	1
+Keep	dir	Developer/bird-model/data/raw	900	40
+Keep	file	Developer/bird-model/weights/best.pt	300	40
+Review	dir	.codex/worktrees/a1b2	900	90
+Review	dir	.cache/whisper	3000	90
+Review	file	Pictures/Photo Booth Library/Pictures/Movie on 03-02-24 at 10.15.mov	400	800
+Safe	dir	Library/Application Support/Linear/Cache	200	2
+Safe	dir	Library/Application Support/GitHub Desktop/Code Cache	60	2
+Safe	dir	Library/Application Support/Loom/GPUCache	10	3
+Safe	dir	Library/Application Support/Linear/Service Worker/CacheStorage	150	2
+Safe	dir	Library/Metadata/CoreSpotlight/index.V2/thumbnail_cache	300	1
+Safe	dir	Library/Containers/com.apple.photoanalysisd/Data/Library/Caches	250	1
+Safe	dir	Library/Containers/com.microsoft.Outlook/Data/Library/Logs	60	5
+Safe	dir	Library/Group Containers/UBF8T346G9.Office/Logs	40	10
+Safe	dir	.cache/puppeteer	400	60
+Safe	dir	Developer/bird-model/.ruff_cache_old	5	40
+Likely	dir	Downloads/bird-model-main 2	400	60
+Likely	dir	Developer/bird-model/.venv	1100	40

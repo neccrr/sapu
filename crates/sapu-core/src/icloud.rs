@@ -12,6 +12,8 @@
 //! `fileproviderctl` on newer macOS.
 
 use crate::error::{Error, Result};
+use crate::progress::Progress;
+use crate::scanner::ScanOptions;
 use crate::tree::{Node, Tree};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,34 @@ pub fn roots(home: &Path) -> Vec<PathBuf> {
         r.push(home.join("Documents"));
     }
     r
+}
+
+/// iCloud folders inside `root`: the part of a scan that can be slow,
+/// because macOS may fetch folder listings from the network.
+pub fn roots_under(root: &Path) -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir().and_then(|h| h.canonicalize().ok()) else { return Vec::new() };
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    roots(&home).into_iter().filter(|r| *r != root && r.starts_with(&root) && r.is_dir()).collect()
+}
+
+/// Scan iCloud folders left out of the main scan. Add the results with
+/// [`Tree::graft`]. Folders that can't be read are skipped.
+pub fn scan_roots(roots: &[PathBuf], opts: &ScanOptions, progress: &Progress) -> Vec<(PathBuf, Node)> {
+    let started = std::time::Instant::now();
+    let out: Vec<_> = roots
+        .iter()
+        .filter(|_| !progress.is_cancelled())
+        .filter_map(|r| match crate::scan(r, opts, progress) {
+            Ok(t) => Some((r.clone(), t.root)),
+            Err(e) => {
+                warn!(path = %r.display(), error = %e, "couldn't scan iCloud folder");
+                None
+            }
+        })
+        .collect();
+    let s = progress.snapshot();
+    info!(files = s.files, ms = started.elapsed().as_millis() as u64, "iCloud scan done");
+    out
 }
 
 pub fn in_icloud(path: &Path, roots: &[PathBuf]) -> bool {

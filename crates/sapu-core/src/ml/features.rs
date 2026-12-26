@@ -230,6 +230,8 @@ pub fn describe(name: &str) -> Option<String> {
         "parent" => format!("directly inside “{v}”"),
         "app" if v == "gone" => "its app is no longer installed".into(),
         "app" => "its app is installed".into(),
+        "kind" if v == "dir" => "it's a folder".into(),
+        "kind" => "it's a file".into(),
         "outside-home" => "outside your home folder".into(),
         _ => return None,
     })

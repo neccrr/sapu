@@ -8,7 +8,7 @@
 
 use crate::{
     error::Result,
-    progress::Progress,
+    progress::{Area, Progress},
     tree::{Kind, Node, ScanStats, Tree},
 };
 use rayon::prelude::*;
@@ -17,7 +17,7 @@ use std::fs::{self, FileType, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{debug, trace};
 
@@ -73,7 +73,8 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
     let name: Box<str> = root.file_name().map(|n| n.to_string_lossy().into()).unwrap_or_else(|| "/".into());
 
     let node = if meta.is_dir() {
-        walk_dir(&root, name, alloc_size(&meta), mtime(&meta), &ctx)
+        let area = progress.add_area(root.clone());
+        walk_dir(&root, name, alloc_size(&meta), mtime(&meta), &ctx, &area, 0)
     } else {
         Node {
             name,
@@ -119,7 +120,18 @@ pub fn dir_size(path: &Path) -> u64 {
     scan(path, &ScanOptions::default(), &Progress::default()).map(|t| t.root.size).unwrap_or(0)
 }
 
-fn walk_dir(path: &Path, name: Box<str>, own_size: u64, own_mtime: u64, ctx: &Ctx) -> Node {
+/// Folders this deep below the root get their own line in the timing report.
+const AREA_DEPTH: usize = 2;
+
+fn walk_dir(
+    path: &Path,
+    name: Box<str>,
+    own_size: u64,
+    own_mtime: u64,
+    ctx: &Ctx,
+    area: &Arc<Area>,
+    depth: usize,
+) -> Node {
     let p = ctx.progress;
     p.dirs.fetch_add(1, Relaxed);
     p.bytes.fetch_add(own_size, Relaxed);
@@ -144,10 +156,12 @@ fn walk_dir(path: &Path, name: Box<str>, own_size: u64, own_mtime: u64, ctx: &Ct
         return node;
     }
 
+    let reading = Instant::now();
     let entries = match fs::read_dir(path) {
         Ok(rd) => rd,
         Err(e) => {
             p.errors.fetch_add(1, Relaxed);
+            area.record(reading.elapsed(), 0);
             debug!(path = %path.display(), error = %e, "cannot read folder");
             node.incomplete = true;
             return node;
@@ -221,8 +235,15 @@ fn walk_dir(path: &Path, name: Box<str>, own_size: u64, own_mtime: u64, ctx: &Ct
         });
     }
 
-    let dirs: Vec<Node> =
-        subdirs.into_par_iter().map(|(path, name, size, mt)| walk_dir(&path, name, size, mt, ctx)).collect();
+    area.record(reading.elapsed(), node.children.len() as u64);
+
+    let dirs: Vec<Node> = subdirs
+        .into_par_iter()
+        .map(|(path, name, size, mt)| {
+            let own = (depth < AREA_DEPTH).then(|| p.add_area(path.clone()));
+            walk_dir(&path, name, size, mt, ctx, own.as_ref().unwrap_or(area), depth + 1)
+        })
+        .collect();
     node.children.extend(dirs);
 
     for c in &node.children {
@@ -277,6 +298,33 @@ mod tests {
         assert_eq!(&*tree.root.children[0].name, "sub", "largest first");
         assert!(tree.root.size >= 60_000);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skipping_then_grafting_equals_a_full_scan() {
+        let dir = std::env::temp_dir().join(format!("sapu-graft-{}", std::process::id()));
+        for (f, kb) in [("Library/Cloud/a/big.bin", 90), ("Library/Other/x.bin", 40), ("Docs/y.bin", 200)] {
+            let f = dir.join(f);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, vec![1u8; kb * 1000]).unwrap();
+        }
+        let dir = dir.canonicalize().unwrap();
+        let full = scan(&dir, &ScanOptions::default(), &Progress::default()).unwrap();
+
+        let slow = dir.join("Library/Cloud");
+        let opts = ScanOptions { skip: vec![slow.clone()], ..Default::default() };
+        let mut tree = scan(&dir, &opts, &Progress::default()).unwrap();
+        assert!(tree.idx_of(&slow).is_none());
+        let progress = Progress::default();
+        for _ in 0..2 {
+            // The second time it's swapped in, not added twice.
+            let node = scan(&slow, &ScanOptions::default(), &progress).unwrap().root;
+            assert!(tree.graft(&slow, node));
+            assert_eq!(serde_json::to_string(&tree.root).unwrap(), serde_json::to_string(&full.root).unwrap());
+        }
+        assert!(progress.area_times().iter().any(|a| a.path == slow.join("a") && a.files == 1));
+        assert!(!tree.graft(Path::new("/elsewhere/x"), full.root.clone()));
         let _ = fs::remove_dir_all(&dir);
     }
 }
