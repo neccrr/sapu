@@ -10,13 +10,14 @@ struct SapuShellApp: App {
         WindowGroup("Sapu") {
             ContentView()
                 .environmentObject(model)
-                .frame(minWidth: 860, minHeight: 540)
+                .frame(minWidth: 980, minHeight: 540)
                 .onAppear {
                     // Swift apps started from the command line don't come to the front on their own.
                     NSApplication.shared.setActivationPolicy(.regular)
                     NSApplication.shared.activate(ignoringOtherApps: true)
                 }
         }
+        .defaultSize(width: 1240, height: 780)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Open Folder…") { model.chooseFolder() }

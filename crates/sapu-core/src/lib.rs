@@ -17,6 +17,7 @@ pub mod safety;
 pub mod scanner;
 pub mod settings;
 pub mod tree;
+pub mod treemap;
 
 pub use advisor::{advise, advise_with, Advice, Recommendation};
 pub use error::{Error, Result};

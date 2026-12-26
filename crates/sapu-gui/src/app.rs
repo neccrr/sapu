@@ -1,5 +1,5 @@
+use crate::fmt;
 use crate::theme::{self, glass, pal, serif};
-use crate::{fmt, treemap};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Id, Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
     Vec2,
@@ -7,6 +7,7 @@ use eframe::egui::{
 use sapu_core::cleaner::Expect;
 use sapu_core::journal::{self, ItemState, Journal};
 use sapu_core::settings::{ICloudScan, Settings};
+use sapu_core::treemap::{self, tiles_for, Area, Tile};
 use sapu_core::{
     advise_with, cleaner, icloud, ml, report, safety, Advice, Category, Judge, Judgement, Kind, Node, Progress,
     Recommendation, ScanOptions, Tree, Verdict,
@@ -1847,33 +1848,11 @@ impl Columns {
     }
 }
 
-/// One tile to draw: either a real child or the "everything small" bucket.
-struct Tile {
-    child: Option<usize>,
-    size: u64,
-}
-
-/// Pick children big enough to see; lump the rest together.
-fn tiles_for(node: &Node, max: usize) -> Vec<Tile> {
-    let min = (node.size as f64 * 0.002) as u64;
-    let mut tiles = Vec::new();
-    let mut rest = 0u64;
-    for (i, c) in node.children.iter().enumerate() {
-        if c.size == 0 {
-            continue;
-        }
-        if tiles.len() < max && c.size >= min {
-            tiles.push(Tile { child: Some(i), size: c.size });
-        } else {
-            rest += c.size;
-        }
-    }
-    if rest > 0 {
-        tiles.push(Tile { child: None, size: rest });
-        // keep largest-first for the layout
-        tiles.sort_by_key(|t| std::cmp::Reverse(t.size));
-    }
-    tiles
+/// Lay out treemap tiles in an egui rect.
+fn lay_out(tiles: &[Tile], rect: Rect) -> Vec<Rect> {
+    let area = Area { x: rect.left(), y: rect.top(), w: rect.width(), h: rect.height() };
+    let to_rect = |a: Area| Rect::from_min_size(egui::pos2(a.x, a.y), Vec2::new(a.w, a.h));
+    treemap::layout(tiles, area).into_iter().map(to_rect).collect()
 }
 
 fn map_view(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
@@ -1896,8 +1875,7 @@ fn map_tiles(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
     }
 
     let tiles = tiles_for(node, 250);
-    let values: Vec<f64> = tiles.iter().map(|t| t.size as f64).collect();
-    let rects = treemap::squarify(&values, area);
+    let rects = lay_out(&tiles, area);
 
     for (k, (tile, rect)) in tiles.iter().zip(rects).enumerate() {
         let rect = rect.shrink(1.5);
@@ -1923,8 +1901,7 @@ fn map_tiles(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
             p.rect_filled(rect, CornerRadius::same(8), base.gamma_multiply(0.55));
             let inner = Rect::from_min_max(rect.min + Vec2::new(2.0, header_h), rect.max - Vec2::new(2.0, 2.0));
             let sub = tiles_for(c, 60);
-            let sub_vals: Vec<f64> = sub.iter().map(|t| t.size as f64).collect();
-            for (j, (st, sr)) in sub.iter().zip(treemap::squarify(&sub_vals, inner)).enumerate() {
+            for (j, (st, sr)) in sub.iter().zip(lay_out(&sub, inner)).enumerate() {
                 let sr = sr.shrink(0.5);
                 let col = match st.child {
                     None => pal().other_tile,

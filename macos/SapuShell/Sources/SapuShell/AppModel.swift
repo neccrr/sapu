@@ -151,6 +151,13 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Treemap tiles for a folder, laid out to fill `size`.
+    func treemap(of entry: FileEntry?, size: CGSize) -> [MapTile] {
+        guard let result else { return [] }
+        let idx = entry?.idxPath ?? []
+        return (try? result.treemap(idxPath: idx, width: Float(size.width), height: Float(size.height))) ?? []
+    }
+
     func largestFiles() -> [FileEntry] {
         result?.largestFiles(count: 100) ?? []
     }

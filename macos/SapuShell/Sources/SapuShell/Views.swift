@@ -155,14 +155,79 @@ struct BrowseView: View {
     @State private var rows: [FileEntry] = []
     @State private var selection: String?
     @State private var pending: Pending?
+    @AppStorage("showTreemap") private var showMap = true
     @Namespace private var glass
 
     private var current: FileEntry? { stack.last }
     private var selected: FileEntry? { rows.first { $0.path == selection } }
 
     var body: some View {
+        HStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                list
+                    .safeAreaInset(edge: .bottom, spacing: 0) { detailCard }
+                    // A click in the treemap brings its row into view.
+                    .onChange(of: selection) { path in
+                        if let path { proxy.scrollTo(path) }
+                    }
+            }
+            .frame(minWidth: 400, maxWidth: .infinity)
+            if showMap {
+                Divider()
+                TreemapView(folder: current, rows: rows, selection: $selection, pending: $pending, open: open)
+                    .padding(10)
+                    .frame(minWidth: 240, maxWidth: .infinity)
+            }
+        }
+        // Floating glass path bar: Back, breadcrumbs and the folder's size.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            GlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    if !stack.isEmpty {
+                        Button { goBack() } label: { Image(systemName: "chevron.left") }
+                            .help("Back")
+                            .glassButton()
+                            .glassID("back", in: glass)
+                    }
+                    Breadcrumbs(root: model.summary?.rootPath ?? model.rootPath, stack: stack) { depth in
+                        stack = Array(stack.prefix(depth))
+                        reload()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .glassCapsule(GlassStyle(interactive: true))
+                    .glassID("path", in: glass)
+                    Spacer(minLength: 0)
+                    Text(Format.size(current?.size ?? model.summary?.bytes ?? 0))
+                        .font(.callout.monospacedDigit())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .glassCapsule()
+                        .glassID("size", in: glass)
+                    Button { showMap.toggle() } label: { Image(systemName: "square.grid.2x2") }
+                        .help(showMap ? "Hide the treemap" : "Show the treemap")
+                        .accessibilityLabel(showMap ? "Hide the treemap" : "Show the treemap")
+                        .glassButton(tint: showMap ? Color.accentColor : nil)
+                        .glassID("map", in: glass)
+                }
+            }
+            .animation(.glassMorph, value: stack.isEmpty)
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+        }
+        .sheet(item: $pending) { p in
+            ConfirmSheet(pending: p) { pending = nil }
+        }
+        .onAppear(perform: reload)
+        .onChange(of: model.generation) { _ in
+            stack = []
+            reload()
+        }
+    }
+
+    private var list: some View {
         let total = max(1, current?.size ?? model.summary?.bytes ?? 1)
-        Table(rows, selection: $selection) {
+        return Table(rows, selection: $selection) {
             TableColumn("Name") { entry in
                 HStack(spacing: 6) {
                     Image(systemName: entry.isDir ? "folder" : "doc")
@@ -180,6 +245,7 @@ struct BrowseView: View {
                     }
                 }
             }
+            .width(min: 140, ideal: 180)
             TableColumn("Size") { entry in
                 HStack {
                     SizeBar(fraction: Double(entry.size) / Double(total))
@@ -210,73 +276,37 @@ struct BrowseView: View {
                 Finder.reveal(entry.path)
             }
         }
-        // Floating glass path bar: Back, breadcrumbs and the folder's size.
-        .safeAreaInset(edge: .top, spacing: 0) {
-            GlassGroup(spacing: 8) {
-                HStack(spacing: 8) {
-                    if !stack.isEmpty {
-                        Button { goBack() } label: { Image(systemName: "chevron.left") }
-                            .help("Back")
-                            .glassButton()
-                            .glassID("back", in: glass)
-                    }
-                    Breadcrumbs(root: model.summary?.rootPath ?? model.rootPath, stack: stack) { depth in
-                        stack = Array(stack.prefix(depth))
-                        reload()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .glassCapsule(GlassStyle(interactive: true))
-                    .glassID("path", in: glass)
-                    Spacer(minLength: 0)
-                    Text(Format.size(current?.size ?? model.summary?.bytes ?? 0))
-                        .font(.callout.monospacedDigit())
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .glassCapsule()
-                        .glassID("size", in: glass)
-                }
-            }
-            .animation(.glassMorph, value: stack.isEmpty)
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-        }
-        // The selected item's verdict morphs in as a glass card above the status bar.
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            GlassGroup {
-                if let entry = selected, let opinion = entry.opinion {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        VerdictBadge(opinion: opinion)
-                        VStack(alignment: .leading, spacing: 2) {
+    }
+
+    /// The selected item's verdict, morphing in as a glass card above the status bar.
+    private var detailCard: some View {
+        GlassGroup {
+            if let entry = selected, let opinion = entry.opinion {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    VerdictBadge(opinion: opinion)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(entry.name).font(.callout.weight(.medium)).lineLimit(1)
-                            Text(opinion.reason).font(.callout).foregroundStyle(.secondary)
+                            Text(opinion.category).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
-                        Spacer()
-                        Text(opinion.category).font(.caption).foregroundStyle(.secondary)
-                        if !entry.inIcloud && opinion.action != .manual {
-                            Button("Move to Trash…") { pending = .trash(entry) }
-                                .glassButton(tint: opinion.verdict.tint)
-                                .disabled(!model.canClean)
-                        }
+                        Text(opinion.reason).font(.callout).foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .glassPanel(cornerRadius: 18, GlassStyle(tint: opinion.verdict.tint.opacity(0.12)))
-                    .glassID("detail", in: glass)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 4)
+                    Spacer()
+                    if !entry.inIcloud && opinion.action != .manual {
+                        Button("Move to Trash…") { pending = .trash(entry) }
+                            .glassButton(tint: opinion.verdict.tint)
+                            .disabled(!model.canClean)
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .glassPanel(cornerRadius: 18, GlassStyle(tint: opinion.verdict.tint.opacity(0.12)))
+                .glassID("detail", in: glass)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
             }
-            .animation(.glassMorph, value: selection)
         }
-        .sheet(item: $pending) { p in
-            ConfirmSheet(pending: p) { pending = nil }
-        }
-        .onAppear(perform: reload)
-        .onChange(of: model.generation) { _ in
-            stack = []
-            reload()
-        }
+        .animation(.glassMorph, value: selection)
     }
 
     private func open(_ entry: FileEntry) {

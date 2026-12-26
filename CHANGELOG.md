@@ -52,6 +52,8 @@
   - a glass detail card for the selected item, and a glass scanning card with live counters.
   Lists stay plain for readability. Reduce Transparency gets solid panels, older macOS gets a
   material, and `SAPU_NO_GLASS=1` turns glass off.
+- **SapuShell has the treemap** beside the list in Browse, laid out by the same code as Sapu.app.
+  Click a tile to select it, double-click to open it, right-click for actions.
 - SapuShell scans a folder given on the command line, like Sapu.app.
 - `scripts/perf-macos.sh` and a Performance workflow measure both apps (scan speed, launch to
   scan done, memory, idle CPU, glass on or off, sizes); see `docs/performance.md`.

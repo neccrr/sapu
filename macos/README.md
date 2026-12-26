@@ -238,7 +238,9 @@ to read. On older macOS versions the same places use a translucent material inst
 What it does:
 
 - **Browse:** scan a folder (with progress and Stop) and explore it largest first, with
-  verdicts, reasons and iCloud status.
+  verdicts, reasons and iCloud status. Beside the list, a **treemap** shows the same folder as
+  tiles: click to select, double-click to open, right-click for actions. The grid button in the
+  path bar hides it.
 - **Recommendations:** grouped into Safe, Likely and Review, with tick boxes, and *Move to
   Trash* for the ticked items.
 - **Largest files** anywhere in the scan.
@@ -290,5 +292,4 @@ How the shell compares with Sapu.app (speed, memory, idle CPU, glass on or off) 
 
 ## Not done yet
 
-- **Treemap** in the SwiftUI shell. Browse is a list for now; Sapu.app has the treemap.
 - **Instant start from the scan cache** in the SwiftUI shell. It always does a fresh scan.
