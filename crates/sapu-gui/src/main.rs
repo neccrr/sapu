@@ -6,7 +6,6 @@ mod fmt;
 mod glass;
 mod logview;
 mod theme;
-mod treemap;
 
 use eframe::egui;
 use std::fs::{self, OpenOptions};

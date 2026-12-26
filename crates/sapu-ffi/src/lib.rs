@@ -17,7 +17,9 @@ use sapu_core::{
     icloud,
     journal::ItemState,
     judge::{Action, Category, Source},
-    ml, paths, safety, Advice, Journal, Judge, Judgement, Node, Progress, Recommendation, ScanOptions, Tree, Verdict,
+    ml, paths, safety,
+    treemap::{self, Area},
+    Advice, Journal, Judge, Judgement, Node, Progress, Recommendation, ScanOptions, Tree, Verdict,
 };
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -28,6 +30,9 @@ uniffi::setup_scaffolding!();
 
 const RISKY_BYTES: u64 = 20_000_000_000;
 const RISKY_COUNT: usize = 100;
+
+/// Room for the folder's name above its contents in the treemap, as in Sapu.app.
+const MAP_HEADER: f32 = 18.0;
 
 // ── Setup ───────────────────────────────────────────────────────────
 
@@ -226,6 +231,35 @@ pub struct FileEntry {
     /// Lives in iCloud Drive or an app's iCloud folder.
     pub in_icloud: bool,
     pub opinion: Option<Opinion>,
+}
+
+/// A tile in the treemap: a file or folder, or everything too small to show.
+/// Positions are in the size passed to [`ScanResult::treemap`], from the top left.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MapTile {
+    /// `None` for "smaller items".
+    pub path: Option<String>,
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// One level of a folder's contents. Empty when the tile is too small for it.
+    pub cells: Vec<MapCell>,
+}
+
+/// Something inside a folder's tile. Same coordinates as the tile.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MapCell {
+    /// `None` for "smaller items".
+    pub name: Option<String>,
+    pub size: u64,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 /// A recommendation: something worth cleaning.
@@ -541,6 +575,33 @@ impl ScanResult {
             .collect())
     }
 
+    /// A treemap of a folder, `width` by `height` points, laid out as in Sapu.app.
+    /// Tiles are largest first.
+    pub fn treemap(&self, idx_path: Vec<u32>, width: f32, height: f32) -> Result<Vec<MapTile>, SapuError> {
+        let (idx, node) = self.node(&idx_path)?;
+        let folder = self.tree.path_of(&idx);
+        let tiles = treemap::tiles_for(node, 250);
+        let areas = treemap::layout(&tiles, Area { x: 0.0, y: 0.0, w: width, h: height });
+        Ok(tiles
+            .iter()
+            .zip(areas)
+            .map(|(tile, a)| {
+                let child = tile.child.map(|i| &node.children[i]);
+                MapTile {
+                    path: child.map(|c| folder.join(&*c.name).display().to_string()),
+                    name: child.map_or_else(|| "Smaller items".into(), |c| c.name.to_string()),
+                    size: tile.size,
+                    is_dir: child.is_some_and(Node::is_dir),
+                    x: a.x,
+                    y: a.y,
+                    w: a.w,
+                    h: a.h,
+                    cells: child.map(|c| map_cells(c, a)).unwrap_or_default(),
+                }
+            })
+            .collect())
+    }
+
     /// Everything worth cleaning: Safe first, then Likely, then Review.
     pub fn suggestions(&self) -> Vec<Suggestion> {
         self.advice
@@ -713,6 +774,28 @@ impl ScanResult {
     }
 }
 
+/// What to draw inside a folder's tile, if there's room.
+fn map_cells(folder: &Node, a: Area) -> Vec<MapCell> {
+    if !folder.is_dir() || a.w <= 73.0 || a.h <= 53.0 {
+        return Vec::new();
+    }
+    let inner = Area { x: a.x + 3.5, y: a.y + 1.5 + MAP_HEADER, w: a.w - 7.0, h: a.h - 5.0 - MAP_HEADER };
+    let tiles = treemap::tiles_for(folder, 60);
+    let areas = treemap::layout(&tiles, inner);
+    tiles
+        .iter()
+        .zip(areas)
+        .map(|(tile, a)| MapCell {
+            name: tile.child.map(|i| folder.children[i].name.to_string()),
+            size: tile.size,
+            x: a.x,
+            y: a.y,
+            w: a.w,
+            h: a.h,
+        })
+        .collect()
+}
+
 fn to_u32(idx: &[usize]) -> Vec<u32> {
     idx.iter().map(|&i| i as u32).collect()
 }
@@ -753,6 +836,29 @@ mod tests {
         assert!(result.children(vec![99]).is_err());
         assert_eq!(result.largest_files(1)[0].size, inside[0].size);
         assert!(scanner.progress().files >= 2);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn treemap_matches_the_list() {
+        let dir = fixture("map");
+        let result = DiskScanner::new().scan(dir.display().to_string(), false).unwrap();
+        let top = result.children(Vec::new()).unwrap();
+
+        let map = result.treemap(Vec::new(), 600.0, 400.0).unwrap();
+        assert_eq!(map[0].path.as_ref(), Some(&top[0].path), "a click on a tile finds its row");
+        assert!(map[0].is_dir);
+        assert_eq!(map[0].cells[0].name.as_deref(), Some("a.bin"));
+        let covered: f32 = map.iter().map(|t| t.w * t.h).sum();
+        assert!((covered - 600.0 * 400.0).abs() < 1.0);
+        for c in &map[0].cells {
+            assert!(c.x >= map[0].x && c.y >= map[0].y + MAP_HEADER);
+            assert!(c.x + c.w <= map[0].x + map[0].w && c.y + c.h <= map[0].y + map[0].h);
+        }
+
+        assert!(result.treemap(vec![99], 600.0, 400.0).is_err());
+        assert!(result.treemap(Vec::new(), 0.0, 0.0).unwrap().is_empty(), "no room yet");
 
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -6,6 +6,8 @@
 //! ~/Library/Application Support/sapu/   things you'd miss: keep
 //!   ai/model.bin          Sapu AI (retrained on every scan)
 //!   ai/feedback.tsv       your Keep / trash choices (teaches the AI)
+//!   reports/<date>/        analytics reports you saved
+//!   settings.json         your choices (e.g. how to scan iCloud)
 //!   safety/protected.txt  your "never touch" list
 //!   safety/journal.jsonl  everything moved to the Trash (powers Undo)
 //! ~/Library/Caches/sapu/                safe to delete anytime
@@ -45,6 +47,14 @@ pub fn model_file() -> PathBuf {
 }
 pub fn feedback_file() -> PathBuf {
     ai_dir().join("feedback.tsv")
+}
+
+/// Analytics reports you asked for.
+pub fn reports_dir() -> PathBuf {
+    data_dir().join("reports")
+}
+pub fn settings_file() -> PathBuf {
+    data_dir().join("settings.json")
 }
 
 pub fn safety_dir() -> PathBuf {
@@ -132,6 +142,13 @@ pub fn usage() -> Vec<Usage> {
             note: "protected list + Undo journal",
             path: safety_dir(),
             bytes: size(&safety_dir()),
+            clearable: false,
+        },
+        Usage {
+            label: "Reports",
+            note: "analytics reports you saved",
+            path: reports_dir(),
+            bytes: size(&reports_dir()),
             clearable: false,
         },
         Usage {

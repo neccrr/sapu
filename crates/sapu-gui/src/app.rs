@@ -1,14 +1,16 @@
+use crate::fmt;
 use crate::theme::{self, glass, pal, serif};
-use crate::{fmt, treemap};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Id, Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
     Vec2,
 };
 use sapu_core::cleaner::Expect;
 use sapu_core::journal::{self, ItemState, Journal};
+use sapu_core::settings::{ICloudScan, Settings};
+use sapu_core::treemap::{self, tiles_for, Area, Tile};
 use sapu_core::{
-    advise_with, cleaner, icloud, ml, safety, Advice, Category, Judge, Judgement, Kind, Node, Progress, Recommendation,
-    ScanOptions, Tree, Verdict,
+    advise_with, cleaner, icloud, ml, report, safety, Advice, Category, Judge, Judgement, Kind, Node, Progress,
+    Recommendation, ScanOptions, Tree, Verdict,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -73,7 +75,23 @@ struct BatchConfirm {
     ack: bool,
 }
 
-type ScanResult = sapu_core::Result<(Tree, Advice, Option<ml::Model>)>;
+/// A finished scan, judged.
+struct Scanned {
+    tree: Tree,
+    advice: Advice,
+    model: Option<ml::Model>,
+    /// iCloud folders left out so far; scanned next, in the background.
+    later: Vec<PathBuf>,
+}
+
+type ScanResult = sapu_core::Result<Scanned>;
+
+/// iCloud being scanned on its own while the other results are on screen.
+struct CloudScan {
+    progress: Arc<Progress>,
+    handle: JoinHandle<Vec<(PathBuf, Node)>>,
+    started: Instant,
+}
 
 enum Phase {
     Scanning { progress: Arc<Progress>, handle: Option<JoinHandle<ScanResult>>, started: Instant },
@@ -111,6 +129,10 @@ struct Browser {
     /// one runs. Nothing can be cleaned until it's `None`.
     cached_at: Option<u64>,
     icloud_roots: Vec<PathBuf>,
+    /// Where the scan spent its time (for the analytics report).
+    areas: Vec<sapu_core::progress::AreaTime>,
+    /// How long the separate iCloud scan took.
+    icloud_took: Option<Duration>,
 }
 
 impl Browser {
@@ -133,6 +155,8 @@ impl Browser {
             cloud: None,
             cached_at: None,
             icloud_roots: dirs::home_dir().map(|h| icloud::roots(&h)).unwrap_or_default(),
+            areas: Vec::new(),
+            icloud_took: None,
         };
         b.set_advice(advice);
         b.rebuild_view();
@@ -158,6 +182,36 @@ impl Browser {
     fn refresh_advice(&mut self) {
         let advice = advise_with(&self.tree, &self.judge, self.model.as_ref());
         self.set_advice(advice);
+    }
+
+    /// Add iCloud folders that were scanned separately. You may have been
+    /// browsing and ticking things meanwhile, so all of that is kept.
+    fn add_icloud(&mut self, found: Vec<(PathBuf, Node)>) {
+        let dir = self.tree.path_of(&self.path);
+        let selected = self.selected.map(|i| self.tree.path_of(&self.idx_path(i)));
+        let ticks: std::collections::HashMap<PathBuf, bool> =
+            self.advice.items.iter().map(|r| r.path.clone()).zip(self.checked.iter().copied()).collect();
+
+        for (path, node) in found {
+            if !self.tree.graft(&path, node) {
+                warn!(path = %path.display(), "iCloud folder has no place in this scan");
+            }
+        }
+
+        self.path = self.tree.idx_of(&dir).unwrap_or_default();
+        self.history = self.path.iter().map(|&i| Some(i)).collect();
+        self.selected = selected.and_then(|p| self.tree.idx_of(&p)).and_then(|i| i.last().copied());
+        self.rebuild_view();
+
+        let mut advice = advise_with(&self.tree, &self.judge, self.model.as_ref());
+        // Only iCloud items are new; anything else missing before was dismissed by you.
+        advice.items.retain(|r| ticks.contains_key(&r.path) || icloud::in_icloud(&r.path, &self.icloud_roots));
+        self.set_advice(advice);
+        for (r, c) in self.advice.items.iter().zip(self.checked.iter_mut()) {
+            if let Some(&was) = ticks.get(&r.path) {
+                *c = was;
+            }
+        }
     }
 
     fn selection_total(&self) -> (usize, u64) {
@@ -294,6 +348,10 @@ enum Action {
     ShowIdx(Vec<usize>),
     /// Ask to trash any item by index path (used by the iCloud tab).
     AskTrashIdx(Vec<usize>),
+    /// Scan iCloud in the background, or wait for it.
+    SetIcloudScan(ICloudScan),
+    /// Save the analytics report and open it.
+    SaveReport,
     /// Delete Sapu's own scan cache.
     ClearCache,
     /// Show one of Sapu's folders in Finder.
@@ -340,6 +398,9 @@ pub struct SapuApp {
     logs: crate::logview::LogViewer,
     /// A fresh scan running in the background while results are on screen.
     refresh: Option<(Arc<Progress>, JoinHandle<ScanResult>, Instant)>,
+    /// iCloud, scanned after everything else.
+    cloud_scan: Option<CloudScan>,
+    settings: Settings,
     /// Sizes of Sapu's own folders (Safety tab).
     data_usage: Vec<sapu_core::paths::Usage>,
     /// Last theme seen, to log Light/Dark switches.
@@ -382,6 +443,8 @@ impl SapuApp {
             logs: crate::logview::LogViewer::new(buffer, log_file),
             last_dark: None,
             refresh: None,
+            cloud_scan: None,
+            settings: Settings::load(),
             data_usage: Vec::new(),
         };
         app.open_root();
@@ -389,26 +452,86 @@ impl SapuApp {
     }
 
     /// Scan + train + advise on a worker thread; the result is also cached.
-    fn spawn_scan(&self) -> (Arc<Progress>, JoinHandle<ScanResult>) {
+    fn spawn_scan(&mut self) -> (Arc<Progress>, JoinHandle<ScanResult>) {
+        self.stop_cloud_scan();
         let progress = Arc::new(Progress::default());
-        let (root, opts, p) = (self.root.clone(), self.opts.clone(), progress.clone());
-        info!(root = %root.display(), "starting scan");
+        let (root, mut opts, p) = (self.root.clone(), self.opts.clone(), progress.clone());
+        let icloud_later = self.settings.icloud_scan == ICloudScan::Background;
+        info!(root = %root.display(), icloud_later, "starting scan");
         let handle = std::thread::spawn(move || {
+            let later = if icloud_later { icloud::roots_under(&root) } else { Vec::new() };
+            opts.skip.extend(later.iter().cloned());
             let tree = sapu_core::scan(&root, &opts, &p)?;
-            // Save for an instant start next time (in the background, it's only a cache).
-            let copy = tree.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = sapu_core::cache::save(&copy) {
-                    warn!(error = %e, "couldn't save scan cache");
-                }
-            });
+            // With iCloud still to come, keep an earlier, complete cache until then.
+            if later.is_empty() || !sapu_core::cache::file_for(&root).exists() {
+                save_cache(&tree);
+            }
             let judge = Judge::new();
             let model = ml::train(&tree, &judge);
             let advice = advise_with(&tree, &judge, Some(&model));
             info!(recommendations = advice.items.len(), "advice ready");
-            Ok((tree, advice, Some(model)))
+            Ok(Scanned { tree, advice, model: Some(model), later })
         });
         (progress, handle)
+    }
+
+    /// Put a finished scan on screen and carry on with iCloud if it was left for later.
+    fn show_scan(&mut self, scanned: Scanned, progress: &Progress, mode: Mode) {
+        let Scanned { tree, advice, model, later } = scanned;
+        let cancelled = tree.stats.cancelled;
+        let mut b = Browser::new(tree, advice, model);
+        b.areas = progress.area_times();
+        b.mode = mode;
+        if mode == Mode::Cloud {
+            b.cloud = dirs::home_dir().map(|h| icloud::summarize(&b.tree, &h));
+        }
+        self.phase = Phase::Ready(Box::new(b));
+        if later.is_empty() || cancelled {
+            return;
+        }
+        info!(folders = later.len(), "scanning iCloud in the background");
+        let progress = Arc::new(Progress::default());
+        let (opts, p) = (self.opts.clone(), progress.clone());
+        let handle = std::thread::spawn(move || icloud::scan_roots(&later, &opts, &p));
+        self.cloud_scan = Some(CloudScan { progress, handle, started: Instant::now() });
+    }
+
+    fn stop_cloud_scan(&mut self) {
+        if let Some(c) = self.cloud_scan.take() {
+            info!("iCloud scan stopped: a new scan starts");
+            c.progress.cancel();
+        }
+    }
+
+    fn poll_cloud_scan(&mut self) {
+        // Adding iCloud moves items around in the tree, so not while a clean
+        // or a question about a particular item is open.
+        let busy = self.job.is_some() || self.confirm.is_some() || self.confirm_batch.is_some();
+        if busy || !self.cloud_scan.as_ref().is_some_and(|c| c.handle.is_finished()) {
+            return;
+        }
+        let CloudScan { progress, handle, started } = self.cloud_scan.take().expect("checked");
+        let Phase::Ready(b) = &mut self.phase else { return };
+        let Ok(found) = handle.join() else {
+            error!("iCloud scan crashed");
+            self.set_status(Status::Err("The iCloud scan crashed. Everything else is complete.".into()));
+            return;
+        };
+        let snap = progress.snapshot();
+        b.add_icloud(found);
+        let st = &mut b.tree.stats;
+        st.files += snap.files;
+        st.dirs += snap.dirs;
+        st.errors += snap.errors;
+        st.bytes = b.tree.root.size;
+        b.icloud_took = Some(started.elapsed());
+        b.areas.extend(progress.area_times());
+        b.areas.sort_by_key(|a| std::cmp::Reverse(a.time));
+        if b.mode == Mode::Cloud {
+            b.cloud = dirs::home_dir().map(|h| icloud::summarize(&b.tree, &h));
+        }
+        save_cache(&b.tree);
+        self.set_status(Status::Ok(format!("iCloud added: {} files", fmt::count(snap.files))));
     }
 
     /// Full-screen scan (nothing to show yet).
@@ -452,21 +575,16 @@ impl SapuApp {
         if !handle.is_finished() {
             return;
         }
-        let (_, handle, _) = self.refresh.take().expect("checked");
+        let (progress, handle, _) = self.refresh.take().expect("checked");
         match handle.join() {
-            Ok(Ok((tree, advice, model))) => {
-                let st = tree.stats;
+            Ok(Ok(scanned)) => {
+                let st = scanned.tree.stats;
                 info!(files = st.files, ms = st.elapsed.as_millis() as u64, "fresh scan replaces the shown one");
                 let mode = match &self.phase {
                     Phase::Ready(b) => b.mode,
                     _ => Mode::Browse,
                 };
-                let mut b = Browser::new(tree, advice, model);
-                b.mode = mode;
-                if mode == Mode::Cloud {
-                    b.cloud = dirs::home_dir().map(|h| icloud::summarize(&b.tree, &h));
-                }
-                self.phase = Phase::Ready(Box::new(b));
+                self.show_scan(scanned, &progress, mode);
                 self.set_status(Status::Ok(format!(
                     "Up to date: {} files scanned in {:.1}s",
                     fmt::count(st.files),
@@ -504,14 +622,15 @@ impl SapuApp {
     }
 
     fn poll_scan(&mut self) {
-        let Phase::Scanning { handle, .. } = &mut self.phase else { return };
+        let Phase::Scanning { handle, progress, .. } = &mut self.phase else { return };
         if !handle.as_ref().is_some_and(|h| h.is_finished()) {
             return;
         }
+        let progress = progress.clone();
         let result = handle.take().expect("checked above").join();
-        self.phase = match result {
-            Ok(Ok((tree, advice, model))) => {
-                let st = tree.stats;
+        match result {
+            Ok(Ok(scanned)) => {
+                let st = scanned.tree.stats;
                 info!(files = st.files, bytes = st.bytes, ms = st.elapsed.as_millis() as u64, "scan done");
                 if st.errors > 0 {
                     self.set_status(Status::Err(format!(
@@ -519,14 +638,14 @@ impl SapuApp {
                         fmt::count(st.errors)
                     )));
                 }
-                Phase::Ready(Box::new(Browser::new(tree, advice, model)))
+                self.show_scan(scanned, &progress, Mode::Browse);
             }
             Ok(Err(e)) => {
                 error!(error = %e, "scan failed");
-                Phase::Failed(e.to_string())
+                self.phase = Phase::Failed(e.to_string());
             }
-            Err(_) => Phase::Failed("The scanner crashed.".into()),
-        };
+            Err(_) => self.phase = Phase::Failed("The scanner crashed.".into()),
+        }
     }
 
     fn apply(&mut self, action: Action) {
@@ -555,6 +674,33 @@ impl SapuApp {
                     self.open_root();
                 } else {
                     debug!("folder picker cancelled");
+                }
+            }
+            Action::SetIcloudScan(mode) => {
+                self.settings.icloud_scan = mode;
+                match self.settings.save() {
+                    Ok(()) => self.set_status(Status::Ok("Saved. This applies from the next scan.".into())),
+                    Err(e) => self.set_status(Status::Err(format!("Couldn't save your choice: {e}"))),
+                }
+            }
+            Action::SaveReport => {
+                let Phase::Ready(b) = &self.phase else { return };
+                let input = report::Input {
+                    tree: &b.tree,
+                    judge: &b.judge,
+                    model: b.model.as_ref(),
+                    areas: &b.areas,
+                    icloud: b.icloud_took,
+                };
+                match report::save(&input) {
+                    Ok(dir) => {
+                        open_file(&dir.join("report.html"));
+                        self.set_status(Status::Ok(format!(
+                            "Report saved in {}, with training data next to it",
+                            fmt::tilde(&dir)
+                        )));
+                    }
+                    Err(e) => self.set_status(Status::Err(format!("Couldn't save the report: {e}"))),
                 }
             }
             Action::ClearCache => match sapu_core::cache::clear() {
@@ -1033,7 +1179,12 @@ impl eframe::App for SapuApp {
         self.poll_scan();
         self.poll_refresh();
         self.poll_job();
-        if matches!(self.phase, Phase::Scanning { .. }) || self.job.is_some() || self.refresh.is_some() {
+        self.poll_cloud_scan();
+        if matches!(self.phase, Phase::Scanning { .. })
+            || self.job.is_some()
+            || self.refresh.is_some()
+            || self.cloud_scan.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
         if self.status.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(8)) {
@@ -1086,7 +1237,13 @@ impl eframe::App for SapuApp {
                         None => format!("Refreshing… {} files so far", fmt::count(s.files)),
                     }
                 });
-                status_bar(ui, &self.phase, self.status.as_ref(), refreshing)
+                let cloud = self.cloud_scan.as_ref().map(|c| {
+                    format!(
+                        "Scanning iCloud in the background… {} files so far. Everything else is ready.",
+                        fmt::count(c.progress.snapshot().files)
+                    )
+                });
+                status_bar(ui, &self.phase, self.status.as_ref(), refreshing.or(cloud))
             });
 
         match &mut self.phase {
@@ -1112,7 +1269,9 @@ impl eframe::App for SapuApp {
             Phase::Ready(b) if b.mode == Mode::Cloud => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(pal().bg).inner_margin(egui::Margin::symmetric(18, 14)))
-                    .show(ui, |ui| cloud_view(ui, b, &mut actions));
+                    .show(ui, |ui| {
+                        cloud_view(ui, b, self.settings.icloud_scan, self.cloud_scan.as_ref(), &mut actions)
+                    });
             }
             Phase::Ready(b) if b.mode == Mode::Safety => {
                 let (history, protected) = (&self.history, &self.protected);
@@ -1553,12 +1712,14 @@ fn list_view(ui: &mut Ui, b: &mut Browser, actions: &mut Vec<Action>) {
             {
                 let pr = cols.pill_rect(rect);
                 paint_pill(p, pr, jd);
-                ui.interact(pr, ui.make_persistent_id(("pill", ci)), Sense::hover()).on_hover_text_at_pointer(format!(
-                    "{} · {}\n{}",
-                    jd.verdict.label(),
-                    jd.category.label(),
-                    jd.reason
-                ));
+                ui.interact(pr, ui.make_persistent_id(("pill", ci)), Sense::hover()).on_hover_ui_at_pointer(|ui| {
+                    ui.label(format!("{} · {}\n{}", jd.verdict.label(), jd.category.label(), jd.reason));
+                    if let (true, Some(model)) = (jd.is_ai(), &b.model) {
+                        ui.add_space(6.0);
+                        let path = b.tree.path_of(&b.idx_path(ci));
+                        reasoning_view(ui, &ml::reasoning(model, &b.judge, &path, c));
+                    }
+                });
             }
 
             // Name (clipped to its column)
@@ -1687,33 +1848,11 @@ impl Columns {
     }
 }
 
-/// One tile to draw: either a real child or the "everything small" bucket.
-struct Tile {
-    child: Option<usize>,
-    size: u64,
-}
-
-/// Pick children big enough to see; lump the rest together.
-fn tiles_for(node: &Node, max: usize) -> Vec<Tile> {
-    let min = (node.size as f64 * 0.002) as u64;
-    let mut tiles = Vec::new();
-    let mut rest = 0u64;
-    for (i, c) in node.children.iter().enumerate() {
-        if c.size == 0 {
-            continue;
-        }
-        if tiles.len() < max && c.size >= min {
-            tiles.push(Tile { child: Some(i), size: c.size });
-        } else {
-            rest += c.size;
-        }
-    }
-    if rest > 0 {
-        tiles.push(Tile { child: None, size: rest });
-        // keep largest-first for the layout
-        tiles.sort_by_key(|t| std::cmp::Reverse(t.size));
-    }
-    tiles
+/// Lay out treemap tiles in an egui rect.
+fn lay_out(tiles: &[Tile], rect: Rect) -> Vec<Rect> {
+    let area = Area { x: rect.left(), y: rect.top(), w: rect.width(), h: rect.height() };
+    let to_rect = |a: Area| Rect::from_min_size(egui::pos2(a.x, a.y), Vec2::new(a.w, a.h));
+    treemap::layout(tiles, area).into_iter().map(to_rect).collect()
 }
 
 fn map_view(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
@@ -1736,8 +1875,7 @@ fn map_tiles(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
     }
 
     let tiles = tiles_for(node, 250);
-    let values: Vec<f64> = tiles.iter().map(|t| t.size as f64).collect();
-    let rects = treemap::squarify(&values, area);
+    let rects = lay_out(&tiles, area);
 
     for (k, (tile, rect)) in tiles.iter().zip(rects).enumerate() {
         let rect = rect.shrink(1.5);
@@ -1763,8 +1901,7 @@ fn map_tiles(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
             p.rect_filled(rect, CornerRadius::same(8), base.gamma_multiply(0.55));
             let inner = Rect::from_min_max(rect.min + Vec2::new(2.0, header_h), rect.max - Vec2::new(2.0, 2.0));
             let sub = tiles_for(c, 60);
-            let sub_vals: Vec<f64> = sub.iter().map(|t| t.size as f64).collect();
-            for (j, (st, sr)) in sub.iter().zip(treemap::squarify(&sub_vals, inner)).enumerate() {
+            for (j, (st, sr)) in sub.iter().zip(lay_out(&sub, inner)).enumerate() {
                 let sr = sr.shrink(0.5);
                 let col = match st.child {
                     None => pal().other_tile,
@@ -1875,6 +2012,25 @@ fn paint_pill(p: &egui::Painter, rect: Rect, jd: &Judgement) {
     p.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), c);
 }
 
+/// Why Sapu AI said what it said: its chances per verdict and the clues.
+fn reasoning_view(ui: &mut Ui, r: &ml::Reasoning) {
+    let chances: Vec<String> = r.chances.iter().map(|(v, p)| format!("{} {:.0}%", v.short(), p * 100.0)).collect();
+    ui.label(RichText::new(chances.join(" · ")).small().color(pal().text));
+    for (title, clues, color) in [
+        (format!("Points to {} (share of all the clues)", r.top().0.short()), &r.reasons_for, pal().text2),
+        ("Points the other way".to_string(), &r.reasons_against, pal().dim),
+    ] {
+        if clues.is_empty() {
+            continue;
+        }
+        ui.add_space(3.0);
+        ui.label(RichText::new(title).small().strong().color(color));
+        for c in clues {
+            ui.label(RichText::new(format!("{:.0}%  {}", c.share * 100.0, c.text)).small().color(color));
+        }
+    }
+}
+
 fn verdict_blurb(v: Verdict) -> &'static str {
     match v {
         Verdict::Safe => "Rebuilt or re-downloaded automatically. Nothing is lost.",
@@ -1906,6 +2062,7 @@ fn advice_view(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
         Some(m) => {
             let mt = &m.metrics;
             let ai_n = adv.items.iter().filter(|r| r.judgement.is_ai()).count();
+            ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!(
                     "Sapu AI · {:.0}% right on items it hadn't seen · learned from {} examples ({} of your choices) · {} AI {} below, never ticked for you",
@@ -1919,6 +2076,16 @@ fn advice_view(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
                 .color(pal().ai),
             )
             .on_hover_text(format!("Trained on this Mac in {} ms. Nothing leaves your Mac.", mt.train_ms));
+            let fresh = b.cached_at.is_none();
+            if ui
+                .add_enabled(fresh, egui::Button::new("Analytics report").small())
+                .on_hover_text("How the scan and Sapu AI did, plus training data. Saved on this Mac only.")
+                .on_disabled_hover_text("Waiting for the fresh scan to finish")
+                .clicked()
+            {
+                actions.push(Action::SaveReport);
+            }
+            });
         }
         None => {
             ui.label(RichText::new("Sapu AI is off").small().color(pal().dim));
@@ -2039,6 +2206,11 @@ fn rec_row(ui: &mut Ui, b: &Browser, i: usize, actions: &mut Vec<Action>) {
                 ui.add(egui::Label::new(RichText::new(parent).small().color(pal().dim)).truncate());
                 let note = if auto { jd.reason.clone() } else { format!("You do this one: {}", jd.reason) };
                 ui.add(egui::Label::new(RichText::new(note).small().color(pal().text2)).wrap());
+                if let (true, Some(model), Some(node)) = (jd.is_ai(), &b.model, b.tree.root.get(&rec.idx_path)) {
+                    egui::CollapsingHeader::new(RichText::new("Sapu AI's reasoning").small().color(pal().ai))
+                        .id_salt(("why", &rec.path))
+                        .show(ui, |ui| reasoning_view(ui, &ml::reasoning(model, &b.judge, &rec.path, node)));
+                }
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2102,7 +2274,7 @@ fn stat_card(ui: &mut Ui, label: &str, value: u64, color: Color32, note: &str) {
     });
 }
 
-fn cloud_view(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
+fn cloud_view(ui: &mut Ui, b: &Browser, scan_mode: ICloudScan, running: Option<&CloudScan>, actions: &mut Vec<Action>) {
     let Some(s) = &b.cloud else { return };
     let p = pal();
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -2127,6 +2299,36 @@ fn cloud_view(ui: &mut Ui, b: &Browser, actions: &mut Vec<Action>) {
             glass(ui, 16, egui::Margin::same(18), None, |ui| {
                 ui.label(RichText::new("This scan doesn't include iCloud.").strong());
                 ui.label(RichText::new("Open your home folder (⌘O) to see your iCloud Drive here.").color(p.dim));
+            });
+            return;
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("When Sapu scans, iCloud is scanned");
+            for (mode, label, hint) in [
+                (ICloudScan::Background, "in the background", "You see everything else first. iCloud is added when it's done."),
+                (ICloudScan::Wait, "with everything else", "Results appear once iCloud is scanned too. Can take much longer."),
+            ] {
+                if ui.radio(scan_mode == mode, label).on_hover_text(hint).clicked() && scan_mode != mode {
+                    actions.push(Action::SetIcloudScan(mode));
+                }
+            }
+        });
+        ui.add_space(10.0);
+        if let Some(c) = running {
+            glass(ui, 16, egui::Margin::same(18), None, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().color(p.accent));
+                    ui.label(RichText::new("Still scanning iCloud").strong());
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} files in {} s. The numbers show up here when it's done; you can use everything else meanwhile.",
+                        fmt::count(c.progress.snapshot().files),
+                        c.started.elapsed().as_secs()
+                    ))
+                    .color(p.dim),
+                );
             });
             return;
         }
@@ -2472,6 +2674,23 @@ fn confirm_dialog(ctx: &egui::Context, c: &mut Confirm) -> Option<bool> {
         info!(path = %c.path.display(), "iCloud delete cancelled");
     }
     result
+}
+
+/// Save for an instant start next time (in the background, it's only a cache).
+fn save_cache(tree: &Tree) {
+    let copy = tree.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = sapu_core::cache::save(&copy) {
+            warn!(error = %e, "couldn't save scan cache");
+        }
+    });
+}
+
+fn open_file(path: &Path) {
+    let tool = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    if let Err(e) = std::process::Command::new(tool).arg(path).spawn() {
+        warn!(path = %path.display(), error = %e, "could not open");
+    }
 }
 
 pub fn reveal_path(path: &Path) {

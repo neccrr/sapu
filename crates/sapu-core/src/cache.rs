@@ -61,6 +61,9 @@ pub fn save(tree: &Tree) -> io::Result<()> {
     if tree.stats.cancelled {
         return Ok(()); // partial scans aren't worth caching
     }
+    // Two saves of the same folder share a temp file, so take turns.
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     let path = file_for(&tree.root_path);
     fs::create_dir_all(paths::scans_dir())?;

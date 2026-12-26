@@ -155,20 +155,25 @@ impl Model {
         (5..=60).map(|i| i as f32 / 10.0).min_by(|a, b| loss(*a).total_cmp(&loss(*b))).unwrap_or(1.0)
     }
 
-    /// Features that pushed hardest towards `class`, strongest first.
-    /// Each weight is compared with the average over all classes, so a
-    /// feature only counts if it favours this class over the others.
-    pub fn explain<'a>(&self, f: &'a [Feature], class: usize) -> Vec<(&'a str, f32)> {
-        let mut out: Vec<(&str, f32)> = f
-            .iter()
+    /// How much each feature pushes towards (+) or away from (-) `class`,
+    /// compared with the average over all classes.
+    pub fn contributions<'a>(&self, f: &'a [Feature], class: usize) -> Vec<(&'a str, f32)> {
+        f.iter()
             .filter(|ft| ft.name != "bias")
             .map(|ft| {
                 let row = &self.w[ft.idx as usize * K..ft.idx as usize * K + K];
                 let mean = row.iter().sum::<f32>() / K as f32;
                 (ft.name.as_str(), (row[class] - mean) * ft.val)
             })
-            .filter(|(_, c)| *c > 0.0)
-            .collect();
+            .collect()
+    }
+
+    /// Features that pushed hardest towards `class`, strongest first.
+    /// Each weight is compared with the average over all classes, so a
+    /// feature only counts if it favours this class over the others.
+    pub fn explain<'a>(&self, f: &'a [Feature], class: usize) -> Vec<(&'a str, f32)> {
+        let mut out = self.contributions(f, class);
+        out.retain(|(_, c)| *c > 0.0);
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
     }

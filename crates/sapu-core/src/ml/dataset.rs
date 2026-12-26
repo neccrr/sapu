@@ -117,6 +117,11 @@ pub fn parse_tsv(text: &str, home: &Path, ctx: &Ctx, weight: f32) -> Vec<Example
     rows(text).map(|r| example(&r, home, ctx, weight)).collect()
 }
 
+/// Paths in the seed, as a source of everyday words that aren't personal.
+pub(crate) fn seed_paths() -> impl Iterator<Item = &'static str> {
+    rows(SEED).map(|r| r.rel)
+}
+
 /// The hand-labelled seed. It has no Mac behind it, so apps count as
 /// installed unless a row says `gone`.
 pub fn seed_examples(ctx: &Ctx) -> Vec<Example> {

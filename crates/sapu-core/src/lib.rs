@@ -11,10 +11,13 @@ pub mod judge;
 pub mod ml;
 pub mod paths;
 pub mod progress;
+pub mod report;
 pub mod rules;
 pub mod safety;
 pub mod scanner;
+pub mod settings;
 pub mod tree;
+pub mod treemap;
 
 pub use advisor::{advise, advise_with, Advice, Recommendation};
 pub use error::{Error, Result};

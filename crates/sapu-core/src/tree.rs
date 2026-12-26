@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -162,6 +162,50 @@ impl Tree {
             out.push(&*node.name);
         }
         out
+    }
+
+    /// Turn a real path back into child indices.
+    pub fn idx_of(&self, path: &Path) -> Option<Vec<usize>> {
+        let mut node = &self.root;
+        let mut idx = Vec::new();
+        for c in path.strip_prefix(&self.root_path).ok()?.components() {
+            let name = c.as_os_str().to_string_lossy();
+            let i = node.children.iter().position(|n| *n.name == *name)?;
+            idx.push(i);
+            node = &node.children[i];
+        }
+        Some(idx)
+    }
+
+    /// Add a folder that was scanned separately (or swap it in, if it's
+    /// already there) and fix every ancestor. Returns false if its parent
+    /// isn't in this tree. Siblings are re-sorted, so index paths taken
+    /// before this call are no longer valid.
+    pub fn graft(&mut self, path: &Path, node: Node) -> bool {
+        let Some(parent) = path.parent().and_then(|p| self.idx_of(p)) else { return false };
+        fn put(at: &mut Node, idx: &[usize], node: Node) {
+            match idx.split_first() {
+                Some((&i, rest)) => put(&mut at.children[i], rest, node),
+                None => {
+                    at.children.retain(|c| c.name != node.name);
+                    at.children.push(node);
+                }
+            }
+            at.sort_children();
+        }
+        let old = self.idx_of(path).and_then(|i| self.root.get(&i)).map_or((0, 0, 0), |n| (n.size, n.files, n.logical));
+        let new = (node.size, node.files, node.logical);
+        let (modified, incomplete) = (node.modified, node.incomplete);
+        for depth in 0..=parent.len() {
+            let n = self.root.get_mut(&parent[..depth]).expect("found above");
+            n.size = (n.size + new.0).saturating_sub(old.0);
+            n.files = (n.files + new.1).saturating_sub(old.1);
+            n.logical = (n.logical + new.2).saturating_sub(old.2);
+            n.modified = n.modified.max(modified);
+            n.incomplete |= incomplete;
+        }
+        put(&mut self.root, &parent, node);
+        true
     }
 
     /// The `n` largest files anywhere in the tree.

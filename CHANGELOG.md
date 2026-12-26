@@ -2,7 +2,7 @@
 
 ## Unreleased
 - **Sapu AI, better and more honest.** On a held-out test set of items the rules don't cover
-  it is right 89.5% of the time (was 80.0%) and finds 57% of what can go (was 43%), with the
+  it is right 88.4% of the time (was 80.0%) and finds 54% of what can go (was 43%), with the
   same 1 wrong "Keep" item flagged. Run `cargo run --release -p sapu-core --example ml_eval`
   to reproduce.
   - Spots data left behind by apps you removed (`~/Library/Application Support/Evernote`
@@ -14,6 +14,19 @@
   - Only your latest choice per item counts, and accepting an AI guess counts less than a
     choice you made yourself. `feedback.tsv` is tidied once it's mostly repeats.
   - New signals: the folder an item sits in, and how many files a folder holds.
+  - Inside a git project (worktrees included), an AI guess is only ever Review, never Safe.
+    Before, a folder of your own work called `modules` could pass for `node_modules`.
+  - 48 more hand-labelled examples, from checking it against a real Mac: your own work that
+    shares a word with junk, app add-ons, agent worktrees, and caches and logs in more places.
+- **iCloud no longer holds up a scan.** Sapu shows everything else first and adds iCloud when
+  it's done; what you've ticked and where you're browsing stay put. Prefer to wait for it?
+  Choose "with everything else" in the iCloud tab. In the terminal, `--no-icloud` leaves it out.
+- **Analytics report** (Recommendations tab, or `sapu report`): where the scan spent its time,
+  how Sapu AI did on your files, and which items would teach it the most. Next to it is
+  `training.tsv`, with personal names replaced, to label and score with
+  `cargo run --release -p sapu-core --example ml_eval -- training.tsv`. Both stay on your Mac.
+- **Sapu AI's reasoning.** Open it under any AI guess in Recommendations, or hover its badge in
+  Browse: the chance of each answer, and the clues for and against.
 - A macOS guide, [`macos/README.md`](macos/README.md): install and first launch, Full Disk
   Access, data locations, iCloud, building Sapu.app (including universal builds), test
   options and how releases are made.
@@ -39,6 +52,8 @@
   - a glass detail card for the selected item, and a glass scanning card with live counters.
   Lists stay plain for readability. Reduce Transparency gets solid panels, older macOS gets a
   material, and `SAPU_NO_GLASS=1` turns glass off.
+- **SapuShell has the treemap** beside the list in Browse, laid out by the same code as Sapu.app.
+  Click a tile to select it, double-click to open it, right-click for actions.
 - SapuShell scans a folder given on the command line, like Sapu.app.
 - `scripts/perf-macos.sh` and a Performance workflow measure both apps (scan speed, launch to
   scan done, memory, idle CPU, glass on or off, sizes); see `docs/performance.md`.

@@ -190,3 +190,57 @@ Review	dir	Library/Application Support/Franz	400	700	gone
 Review	dir	Library/Containers/com.microsoft.onenote.mac	700	500	gone
 Review	dir	Library/Application Support/BlueStacks	3000	600	gone
 Review	dir	Library/Group Containers/group.com.getdropbox.dropbox	200	400	gone
+# ── added in 0.12: from checking Sapu AI against a real Mac (generic versions) ──
+# Work that shares a word with junk: "modules" isn't node_modules, "cache" can be source code.
+Keep	dir	.copilot/worktrees/course/branch-1/content/modules	300	60
+Keep	dir	.copilot/worktrees/course/branch-1/content	900	60
+Keep	dir	.gemini/worktrees/api/src/modules	20	10
+Keep	dir	.gemini/worktrees/api/packages	80	10
+Keep	dir	.gemini/worktrees/site/public/assets	120	60
+Keep	dir	Documents/code/course/content/modules	300	60
+Keep	dir	Documents/code/course/content	900	60
+Keep	dir	Documents/code/web/src/modules	10	20
+Keep	dir	Documents/code/infra/modules	5	200
+Keep	dir	Documents/code/web/src/cache	1	30
+Keep	dir	Documents/code/api/internal/cache	1	60
+Keep	dir	Documents/code/web/public	150	90
+Keep	dir	Documents/code/web/packages	60	20
+Keep	dir	Documents/code/ml/data	800	60
+Keep	dir	Documents/code/ml/checkpoints	900	30
+Keep	file	Documents/code/ml/models/final.onnx	200	60
+Keep	dir	Projects/course/static/images	150	120
+# Tools and add-ons that apps run from hidden or app-data folders.
+Keep	dir	Library/Application Support/Raycast/extensions	400	20
+Keep	dir	Library/Application Support/Code/User/History	30	2
+Keep	dir	Library/Application Support/Sublime Text/Packages	20	60
+Keep	dir	Library/Application Support/Notion/Session Storage	5	1
+Keep	dir	Library/Application Support/Slack/databases	10	2
+Keep	dir	.local/share/pipx/venvs	300	60
+Keep	dir	.local/bin	50	30
+Keep	dir	.vim/plugged	900	10
+Keep	dir	Library/LaunchAgents	1	100
+Keep	dir	Library/Reminders	20	1
+Keep	dir	Library/Photos	100	1
+Keep	dir	Library/Safari	200	1
+# Big and personal, or slow to download again.
+Review	dir	.copilot/worktrees/course/branch-1	1200	90
+Review	dir	.gemini/worktrees/api	600	90
+Review	dir	.cache/modelscope/hub	4000	90
+Review	file	Pictures/Photo Booth Library/Pictures/Movie on 12-05-23 at 20.41.mov	400	900
+Review	file	Movies/Screen recordings/demo-long.mov	450	400
+# Caches and logs in more places.
+Safe	dir	Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches	290	1
+Safe	dir	Library/Containers/com.microsoft.Powerpoint/Data/Library/Caches	100	5
+Safe	dir	Library/Containers/com.microsoft.Excel/Data/Library/Logs	50	10
+Safe	dir	Library/Containers/com.microsoft.Powerpoint/Data/Library/Logs	50	10
+Safe	dir	Library/Group Containers/group.com.apple.stocks/Library/Caches	30	3
+Safe	dir	Library/Metadata/CoreSpotlight/SpotlightKnowledgeEvents/index.V2/embedding_cache	300	1
+Safe	dir	Library/Application Support/Slack/DawnWebGPUCache	10	3
+Safe	dir	Library/Application Support/Notion/Crashpad	20	20
+Safe	dir	.cache/ms-playwright	900	60
+Safe	dir	.cache/node	100	40
+# Easy to make again.
+Likely	dir	Documents/code/ml/.venv	900	60
+Likely	dir	Documents/code/bot/.venv	300	120
+Likely	dir	Downloads/project-main	300	60
+Likely	dir	Downloads/some-model 3	500	60

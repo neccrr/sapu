@@ -86,6 +86,12 @@ fn is_app_data_root(path: &Path, home: &Path) -> bool {
         && comps.get(1).is_some_and(|c| containers.contains(&c.as_str()))
 }
 
+/// Is this inside a project under version control? `.git` is a folder in a
+/// normal clone and a file in a git worktree (what coding agents create).
+fn in_git_project(path: &Path, home: &Path) -> bool {
+    path.ancestors().skip(1).take_while(|p| *p != home && p.starts_with(home)).any(|p| p.join(".git").exists())
+}
+
 /// The model's verdict for an item, if it's confident enough.
 /// Never returns Keep (that's the rules' job) and never acts on its own.
 ///
@@ -94,7 +100,9 @@ fn is_app_data_root(path: &Path, home: &Path) -> bool {
 ///   unless their app is gone, and then only ever as Review;
 /// - the evidence must include something about the item itself (its name or
 ///   file type), not just where it lives, so "it's in Application Support"
-///   alone can never justify deleting something.
+///   alone can never justify deleting something;
+/// - inside a git project it's only ever Review: a folder called `modules`
+///   may be packages, or it may be your work.
 pub fn predict(model: &Model, judge: &Judge, path: &Path, node: &Node) -> Option<Judgement> {
     let ctx = Ctx { home: judge.home(), now: judge.now(), apps: &model.apps };
     let f = features::extract(path, node, &ctx);
@@ -121,14 +129,68 @@ pub fn predict(model: &Model, judge: &Judge, path: &Path, node: &Node) -> Option
     }
     let reasons: Vec<String> = evidence.into_iter().filter_map(|(name, _)| features::describe(name)).take(3).collect();
     let because = if reasons.is_empty() { String::new() } else { format!(": {}", reasons.join(", ")) };
+    let in_project = in_git_project(path, judge.home());
+    if in_project {
+        verdict = Verdict::Review;
+    }
+    let caution = if in_project { " It's inside a git project, so check it isn't your own work." } else { "" };
     Some(Judgement {
         verdict,
         category: Category::AiGuess,
-        reason: format!("Sapu AI is {:.0}% sure{}.", (p[k] * 100.0).min(99.0), because),
+        reason: format!("Sapu AI is {:.0}% sure{because}.{caution}", (p[k] * 100.0).min(99.0)),
         action: Action::TrashItem,
         look_inside: false,
         source: Source::Model { confidence: p[k] },
     })
+}
+
+/// Why the model leans the way it does, for showing next to an AI guess.
+#[derive(Debug, Clone)]
+pub struct Reasoning {
+    /// Chance per verdict, in the order of [`CLASSES`].
+    pub chances: [(Verdict, f32); 4],
+    /// What speaks for the top verdict, strongest first.
+    pub reasons_for: Vec<Clue>,
+    /// What speaks against it, strongest first.
+    pub reasons_against: Vec<Clue>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Clue {
+    pub text: String,
+    /// Share of all the evidence, for and against (0–1).
+    pub share: f32,
+}
+
+impl Reasoning {
+    pub fn top(&self) -> (Verdict, f32) {
+        self.chances.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((Verdict::Keep, 0.0))
+    }
+}
+
+/// The model's full reasoning about an item, whether or not it's sure
+/// enough to suggest it.
+pub fn reasoning(model: &Model, judge: &Judge, path: &Path, node: &Node) -> Reasoning {
+    let f = features::extract(path, node, &Ctx { home: judge.home(), now: judge.now(), apps: &model.apps });
+    let p = model.predict(&f);
+    let clues = model.contributions(&f, argmax(&p));
+    let total: f32 = clues.iter().map(|(_, c)| c.abs()).sum::<f32>().max(f32::MIN_POSITIVE);
+    let pick = |sign: f32| -> Vec<Clue> {
+        let mut v: Vec<Clue> = clues
+            .iter()
+            .filter(|(_, c)| c * sign > 0.0)
+            .filter_map(|(name, c)| Some(Clue { text: features::describe(name)?, share: c.abs() / total }))
+            .filter(|c| c.share >= 0.02)
+            .collect();
+        v.sort_by(|a, b| b.share.total_cmp(&a.share));
+        v.truncate(5);
+        v
+    };
+    Reasoning {
+        chances: std::array::from_fn(|k| (CLASSES[k], p[k])),
+        reasons_for: pick(1.0),
+        reasons_against: pick(-1.0),
+    }
 }
 
 /// Rules first; the model only fills the gaps.
@@ -172,8 +234,38 @@ mod tests {
         let p = home.join("Library/Application Support/SomeNewChatApp");
         assert!(predict(&model, &judge, &p, &node("SomeNewChatApp", Kind::Dir, 900, 2, now)).is_none());
 
+        // Your own work can share a word with junk (`node_modules`).
+        let p = home.join("Documents/code/book/chapters/modules");
+        let jd = predict(&model, &judge, &p, &node("modules", Kind::Dir, 300, 60, now));
+        assert!(jd.is_none(), "{jd:?}");
+
         // A recent document should not be suggested.
         let p = home.join("Documents/Lab notes.docx");
         assert!(predict(&model, &judge, &p, &node("Lab notes.docx", Kind::File, 2, 3, now)).is_none());
+    }
+
+    #[test]
+    fn inside_a_git_project_is_only_ever_review() {
+        let now = 2_000_000_000;
+        let dir = std::env::temp_dir().join(format!("sapu-ml-git-{}", std::process::id()));
+        let item = dir.join("work/book/Cache");
+        std::fs::create_dir_all(&item).unwrap();
+        let judge = Judge::with(dir.clone(), now);
+        let home = judge.home().to_path_buf();
+        let apps = apps::Apps::unknown();
+        let ctx = Ctx { home: &home, now, apps: &apps };
+        let mut model = Model::train(&dataset::seed_examples(&ctx), &model::TrainConfig::default());
+        model.metrics.temperature = 1.0; // this test is about the guard, not calibration
+
+        let item = home.join("work/book/Cache");
+        let n = node("Cache", Kind::Dir, 300, 60, now);
+        assert_eq!(predict(&model, &judge, &item, &n).map(|j| j.verdict), Some(Verdict::Safe));
+
+        // A worktree's `.git` is a file, not a folder.
+        std::fs::write(home.join("work/book/.git"), "gitdir: /elsewhere\n").unwrap();
+        let jd = predict(&model, &judge, &item, &n).unwrap();
+        assert_eq!(jd.verdict, Verdict::Review);
+        assert!(jd.reason.contains("git project"), "{}", jd.reason);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
